@@ -292,7 +292,7 @@ class PhiLocalService private constructor(private val context: Context) {
             return false
         }
         val hash = sha256Hex(partial)
-        if (!hash.equals(config.sha256, ignoreCase = true)) {
+        if (hash != config.sha256) {
             Log.e(TAG, "Model checksum mismatch: got $hash expected ${config.sha256}")
             partial.delete()
             return false
