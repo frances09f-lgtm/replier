@@ -1,3 +1,10 @@
+## Replier v1.2.2
+
+### Fixes
+- The on-phone model download now works when Hugging Face is slow or unreachable. It retries each source up to four times, resumes from the bytes already on disk instead of starting over, and falls back to a second copy of the same file hosted on this repo's releases.
+- A failed download now says why, and keeps saying it: the reason stays under the model tile with a Retry button (and is recorded in Logs) instead of vanishing with a snackbar.
+- The download is only accepted after the file size, the GGUF header and the SHA-256 all match, so a half-written or corrupted file can no longer sit there looking downloaded.
+
 ## Replier v1.2.1
 
 ### Fixes
