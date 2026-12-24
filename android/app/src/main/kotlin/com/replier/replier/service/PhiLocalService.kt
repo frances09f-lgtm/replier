@@ -38,6 +38,7 @@ class PhiLocalService private constructor(private val context: Context) {
             val sizeBytes: Long,
             val sha256: String,
             val description: String,
+            val mirrors: List<String> = emptyList(),
             val threads: Int = 4,
             val contextSize: Int = 2048,
         )
@@ -51,10 +52,16 @@ class PhiLocalService private constructor(private val context: Context) {
                 sizeBytes = 807_694_464L,
                 sha256 = "6f85a640a97cf2bf5b8e764087b1e83da0fdb51d7c9fab7d0fece9385611df83",
                 description = "~800MB, blazing fast for basic replies",
+                mirrors = listOf(MODEL_MIRROR_GITHUB),
                 threads = 4,
                 contextSize = 4096,
             ),
         )
+
+        // Second source for the same bytes, used when Hugging Face is unreachable.
+        // CI publishes this file once under the model-llama-3.2-1b release.
+        const val MODEL_MIRROR_GITHUB =
+            "https://github.com/frances09f-lgtm/replier/releases/download/model-llama-3.2-1b/llama-3.2-1b-instruct-q4_k_m.gguf"
 
         private const val LLAMA_BEGIN = "<|begin_of_text|>"
         private const val LLAMA_HDR_START = "<|" + "start_header_id|>"
@@ -126,64 +133,186 @@ class PhiLocalService private constructor(private val context: Context) {
         downloadProgressMap[modelId] = 0
 
         downloadExecutor.execute {
-            var conn: HttpURLConnection? = null
+            var ok = false
+            var error: String? = null
             try {
                 val target = getModelFile(config)
                 val partial = File(target.path + ".part")
-                if (partial.length() >= config.sizeBytes) partial.delete()
-                var offset = partial.length()
-                if (context.filesDir.usableSpace < config.sizeBytes - offset + 100_000_000L) throw java.io.IOException("Not enough free space. ${config.displayName} needs about ${(config.sizeBytes / 1_000_000) + 100} MB free storage.")
-                var next = URL(config.url)
-                var redirects = 0
-                while (true) {
-                    if (next.protocol != "https") throw java.io.IOException("Download redirected to an insecure URL")
-                    conn = next.openConnection() as HttpURLConnection
-                    conn.connectTimeout = 30_000
-                    conn.readTimeout = 120_000
-                    conn.instanceFollowRedirects = false
-                    conn.setRequestProperty("User-Agent", "Replier/17 Android model download")
-                    if (offset > 0) conn.setRequestProperty("Range", "bytes=$offset-")
-                    val code = conn.responseCode
-                    if (code in listOf(301,302,303,307,308)) {
-                        if (++redirects > 10) throw java.io.IOException("Too many download redirects")
-                        val location = conn.getHeaderField("Location") ?: throw java.io.IOException("Missing redirect destination")
-                        next = URL(next, location); conn.disconnect(); continue
-                    }
-                    if (code != 200 && code != 206) throw java.io.IOException("Model server returned HTTP $code. Check your connection and try again.")
-                    if (code == 200) offset = 0
-                    if (code == 206 && conn.getHeaderField("Content-Range")?.startsWith("bytes $offset-") != true) throw java.io.IOException("Invalid resume response. Try again.")
-                    break
+                if (partial.length() > config.sizeBytes) partial.delete()
+
+                val free = context.filesDir.usableSpace
+                val needed = config.sizeBytes - partial.length() + ModelDownloadPlan.FREE_SPACE_HEADROOM
+                if (free < needed) {
+                    throw IOException(
+                        "Not enough free space: ${config.displayName} needs about " +
+                            "${ModelDownloadPlan.megabytes(needed)} MB free, but only " +
+                            "${ModelDownloadPlan.megabytes(free)} MB is available."
+                    )
                 }
-                var totalRead = offset
-                conn.inputStream.use { input ->
-                    FileOutputStream(partial, offset > 0).use { output ->
-                        val buffer = ByteArray(64 * 1024)
-                        while (true) {
-                            val count = input.read(buffer); if (count < 0) break
-                            output.write(buffer, 0, count); totalRead += count
-                            if (totalRead > config.sizeBytes) throw java.io.IOException("Unexpected model size")
-                            val progress = (totalRead * 100 / config.sizeBytes).toInt().coerceIn(0,99)
-                            if (progress != downloadProgressMap[modelId]) { downloadProgressMap[modelId]=progress; onProgress?.invoke(progress) }
+
+                val sources = ModelDownloadPlan.sources(config.url, config.mirrors)
+                val failures = ArrayList<String>()
+                sourceLoop@ for (source in sources) {
+                    for (attempt in 1..ModelDownloadPlan.MAX_ATTEMPTS_PER_SOURCE) {
+                        try {
+                            downloadFromSource(source, config, partial, modelId, onProgress)
+                            if (!installVerifiedModel(partial, target, config)) {
+                                throw IOException("Downloaded file failed the size or checksum check")
+                            }
+                            ok = true
+                            break@sourceLoop
+                        } catch (e: IOException) {
+                            val detail = e.message ?: e.javaClass.simpleName
+                            failures += "${ModelDownloadPlan.hostOf(source)}: $detail"
+                            Log.w(TAG, "Model download from ${ModelDownloadPlan.hostOf(source)} failed (try $attempt/${ModelDownloadPlan.MAX_ATTEMPTS_PER_SOURCE}): $detail")
+                            if (attempt < ModelDownloadPlan.MAX_ATTEMPTS_PER_SOURCE) {
+                                try { Thread.sleep(ModelDownloadPlan.backoffMillis(attempt)) } catch (_: InterruptedException) {}
+                            }
                         }
                     }
                 }
-                if (partial.length() != config.sizeBytes || !validGguf(partial)) throw java.io.IOException("Download incomplete. Tap Download again to resume.")
-                val digest = java.security.MessageDigest.getInstance("SHA-256")
-                partial.inputStream().use { input -> val buffer=ByteArray(64*1024); while(true){val count=input.read(buffer);if(count<0)break;digest.update(buffer,0,count)} }
-                val hash=digest.digest().joinToString(""){ "%02x".format(it) }
-                if (hash != config.sha256) { partial.delete(); throw java.io.IOException("Model integrity check failed. Please download again.") }
-                if (target.exists()) target.delete()
-                if (!partial.renameTo(target)) throw java.io.IOException("Could not save model to app storage")
-                downloadProgressMap[modelId]=100; onProgress?.invoke(100)
-                onComplete?.invoke(true,null)
+                if (!ok) throw IOException(ModelDownloadPlan.failureMessage(failures))
+                downloadProgressMap[modelId] = 100
+                onProgress?.invoke(100)
             } catch (e: Exception) {
                 Log.e(TAG, "Download failed for $modelId", e)
-                onComplete?.invoke(false, e.message ?: "Download failed. Check connection and free storage.")
+                error = e.message ?: "Download failed. Check your connection and free storage."
             } finally {
-                conn?.disconnect()
                 downloadingMap[modelId] = false
             }
+            setLastDownloadError(modelId, if (ok) null else error)
+            deliverOnMain { onComplete?.invoke(ok, error) }
         }
+    }
+
+    /** Last download failure kept for the model tile, so it stays visible after the snackbar. */
+    fun getLastDownloadError(modelId: String): String? =
+        modelPrefs().getString("download_error_$modelId", null)
+
+    private fun setLastDownloadError(modelId: String, message: String?) {
+        val editor = modelPrefs().edit()
+        if (message == null) editor.remove("download_error_$modelId") else editor.putString("download_error_$modelId", message)
+        editor.apply()
+    }
+
+    private fun modelPrefs() =
+        context.getSharedPreferences("replier_local_model", Context.MODE_PRIVATE)
+
+    private val mainHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
+
+    private fun deliverOnMain(block: () -> Unit) {
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) block() else mainHandler.post(block)
+    }
+
+    /**
+     * One download attempt from one source. Resumes from the .part file when it
+     * can, follows redirects by hand (so an insecure hop is refused), and throws
+     * IOException with a readable reason on anything else.
+     */
+    private fun downloadFromSource(
+        sourceUrl: String,
+        config: ModelConfig,
+        partial: File,
+        modelId: String,
+        onProgress: ((Int) -> Unit)?,
+    ) {
+        var offset = ModelDownloadPlan.nextOffset(partial.length(), config.sizeBytes)
+        var next = URL(sourceUrl)
+        var redirects = 0
+        var conn: HttpURLConnection? = null
+        try {
+            while (true) {
+                if (next.protocol != "https") throw IOException("Download redirected to an insecure URL")
+                val c = next.openConnection() as HttpURLConnection
+                conn = c
+                c.connectTimeout = ModelDownloadPlan.CONNECT_TIMEOUT_MS
+                c.readTimeout = ModelDownloadPlan.READ_TIMEOUT_MS
+                c.instanceFollowRedirects = false
+                c.useCaches = false
+                c.setRequestProperty("User-Agent", ModelDownloadPlan.USER_AGENT)
+                c.setRequestProperty("Accept-Encoding", "identity")
+                if (offset > 0) c.setRequestProperty("Range", "bytes=$offset-")
+                val code = c.responseCode
+                if (code in 300..399) {
+                    if (++redirects > 10) throw IOException("Too many download redirects")
+                    val location = c.getHeaderField("Location") ?: throw IOException("Missing redirect destination")
+                    next = URL(next, location)
+                    c.disconnect(); conn = null
+                    continue
+                }
+                if (code == 416) {
+                    partial.delete()
+                    throw IOException("The server rejected the resume point; starting again from zero")
+                }
+                if (code == 200) offset = 0
+                if (code != 200 && code != 206) throw IOException("Model server returned HTTP $code")
+                if (code == 206) {
+                    val range = c.getHeaderField("Content-Range")
+                    if (range == null || !range.startsWith("bytes $offset-")) {
+                        partial.delete()
+                        throw IOException("The server sent an unexpected byte range; starting again from zero")
+                    }
+                }
+                break
+            }
+            var totalRead = offset
+            conn!!.inputStream.use { input ->
+                FileOutputStream(partial, offset > 0).use { output ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        output.write(buffer, 0, count)
+                        totalRead += count
+                        if (totalRead > config.sizeBytes) throw IOException("Server sent more data than the model should be")
+                        val progress = (totalRead * 100 / config.sizeBytes).toInt().coerceIn(0, 99)
+                        if (progress != downloadProgressMap[modelId]) {
+                            downloadProgressMap[modelId] = progress
+                            onProgress?.invoke(progress)
+                        }
+                    }
+                }
+            }
+            if (partial.length() != config.sizeBytes) {
+                throw IOException(
+                    "Connection stopped at ${ModelDownloadPlan.megabytes(partial.length())} of " +
+                        "${ModelDownloadPlan.megabytes(config.sizeBytes)} MB"
+                )
+            }
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    /** Size, GGUF header and SHA-256 must all match before the file replaces the model. */
+    private fun installVerifiedModel(partial: File, target: File, config: ModelConfig): Boolean {
+        if (!partial.exists() || partial.length() != config.sizeBytes) return false
+        if (!validGguf(partial)) {
+            partial.delete()
+            return false
+        }
+        val hash = sha256Hex(partial)
+        if (!hash.equals(config.sha256, ignoreCase = true)) {
+            Log.e(TAG, "Model checksum mismatch: got $hash expected ${config.sha256}")
+            partial.delete()
+            return false
+        }
+        if (target.exists() && !target.delete()) throw IOException("Could not replace the old model file")
+        if (!partial.renameTo(target)) throw IOException("Could not save the model into app storage")
+        return true
+    }
+
+    private fun sha256Hex(file: File): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                digest.update(buffer, 0, count)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
     fun deleteModel(modelId: String) {
@@ -424,3 +553,46 @@ class PhiLocalService private constructor(private val context: Context) {
     }
 }
 
+/**
+ * Pure decisions for the local-model download: which sources to try, how long
+ * to wait between attempts, and how a failure reads. No Android types, so it
+ * is unit tested on the JVM.
+ */
+object ModelDownloadPlan {
+    const val MAX_ATTEMPTS_PER_SOURCE = 4
+    const val FREE_SPACE_HEADROOM = 100_000_000L
+    const val CONNECT_TIMEOUT_MS = 30_000
+    const val READ_TIMEOUT_MS = 60_000
+    const val USER_AGENT = "Replier Android model download"
+
+    fun sources(primary: String, mirrors: List<String> = emptyList()): List<String> =
+        (listOf(primary) + mirrors)
+            .map { it.trim() }
+            .filter { it.startsWith("https://") && it.length > 8 }
+            .distinct()
+
+    fun hostOf(url: String): String = try {
+        java.net.URI(url).host ?: "model server"
+    } catch (_: Exception) {
+        "model server"
+    }
+
+    fun backoffMillis(attempt: Int): Long = when {
+        attempt <= 1 -> 2_000L
+        attempt == 2 -> 5_000L
+        attempt == 3 -> 10_000L
+        else -> 20_000L
+    }
+
+    /** Bytes already on disk that can be kept and resumed from. */
+    fun nextOffset(partialLength: Long, expectedBytes: Long): Long =
+        if (partialLength in 0..expectedBytes) partialLength else 0L
+
+    fun megabytes(bytes: Long): Long = bytes / 1_000_000L
+
+    fun failureMessage(failures: List<String>): String {
+        val distinct = failures.distinct()
+        if (distinct.isEmpty()) return "Download failed. Check your connection and try again."
+        return "Download failed: " + distinct.joinToString("; ")
+    }
+}
