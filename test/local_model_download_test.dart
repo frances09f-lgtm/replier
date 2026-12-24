@@ -6,7 +6,7 @@ void main(){
   final k=File('android/app/src/main/kotlin/com/replier/replier/service/PhiLocalService.kt').readAsStringSync();
   expect(k,contains('MAX_ATTEMPTS_PER_SOURCE'));
   expect(k,contains('for (attempt in 1..ModelDownloadPlan.MAX_ATTEMPTS_PER_SOURCE)'));
-  expect(k,contains('setRequestProperty("Range", "bytes=$offset-")'));
+  expect(k,contains('setRequestProperty("Range", "bytes=\$offset-")'));
   expect(k,contains('code == 416'));
   expect(k,contains('MODEL_MIRROR_GITHUB'));
   expect(k,contains('getLastDownloadError'));
