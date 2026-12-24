@@ -127,8 +127,10 @@ void main() {
     await t.tap(q);
     await t.pumpAndSettle();
     expect(requested, isTrue);
-    expect(
-        find.textContaining('Fixture model server HTTP 503'), findsOneWidget);
+    // The reason is shown twice on purpose: once in the snackbar and once
+    // under the model tile, where it stays after the snackbar goes.
+    expect(find.textContaining('Fixture model server HTTP 503'),
+        findsAtLeastNWidgets(1));
   });
   testWidgets('Cloudflare settings card and account dialog at phone width',
       (t) async {

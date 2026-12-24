@@ -52,3 +52,25 @@ jobs:
           else
             gh release create "$TAG" "build/app/outputs/flutter-apk/Replier.apk" --target "$GITHUB_SHA" --title "Replier $TAG" --notes-file .github/release-notes.md --latest
           fi
+      # One-time second source for the on-phone model, so a download does not
+      # depend on Hugging Face being reachable from the phone. Published once
+      # under its own tag and never marked latest, so the in-app updater is
+      # unaffected. A failure here must not fail the app build.
+      - name: Publish the on-phone model mirror (once)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="model-llama-3.2-1b"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Model mirror already published"
+            exit 0
+          fi
+          curl -sSL --retry 3 --retry-delay 5 -o llama-3.2-1b-instruct-q4_k_m.gguf \
+            "https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q4_K_M.gguf"
+          echo "6f85a640a97cf2bf5b8e764087b1e83da0fdb51d7c9fab7d0fece9385611df83  llama-3.2-1b-instruct-q4_k_m.gguf" | sha256sum -c -
+          gh release create "$TAG" llama-3.2-1b-instruct-q4_k_m.gguf \
+            --title "Replier on-phone model mirror" \
+            --latest=false \
+            --notes "Mirror of bartowski/Llama-3.2-1B-Instruct-GGUF Q4_K_M (SHA-256 6f85a640a97cf2bf5b8e764087b1e83da0fdb51d7c9fab7d0fece9385611df83). Replier downloads this copy when Hugging Face cannot be reached." 

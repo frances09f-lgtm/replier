@@ -1580,6 +1580,9 @@ class _ModelRadioTileState extends State<_ModelRadioTile>
   bool? _available;
   bool _downloading = false;
   int _progress = 0;
+  // Last download failure, kept on screen so it can be read or reported
+  // instead of disappearing with a snackbar.
+  String? _lastError;
   // Start in checking state so the first frame already reserves the loading
   // layout instead of jumping: content -> spinner -> content.
   bool _checking = false;
@@ -1620,7 +1623,15 @@ class _ModelRadioTileState extends State<_ModelRadioTile>
       if (result != null && mounted) {
         final available = result['available'] == true;
         if (widget.modelId != null) _statusCache[widget.modelId!] = available;
-        setState(() => _available = available);
+        final lastError = result['lastError'];
+        setState(() {
+          _available = available;
+          _lastError = available
+              ? null
+              : (lastError is String && lastError.isNotEmpty
+                  ? lastError
+                  : _lastError);
+        });
       }
     } catch (_) {
       // Leave previous/cached value; don't collapse the tile on error.
@@ -1628,10 +1639,21 @@ class _ModelRadioTileState extends State<_ModelRadioTile>
     if (mounted) setState(() => _checking = false);
   }
 
+  String _readableError(Object error) {
+    var text = error
+        .toString()
+        .replaceFirst('StateError: ', '')
+        .replaceFirst('Bad state: ', '')
+        .trim();
+    if (text.length > 240) text = '${text.substring(0, 240)}...';
+    return text;
+  }
+
   Future<void> _download() async {
     setState(() {
       _downloading = true;
       _progress = 0;
+      _lastError = null;
     });
     try {
       const channel = MethodChannel('com.replier.replier/native');
@@ -1649,11 +1671,14 @@ class _ModelRadioTileState extends State<_ModelRadioTile>
         throw StateError(result?['error']?.toString() ??
             'Download failed. Check network and storage.');
       }
+      if (mounted) setState(() => _lastError = null);
       await _checkStatus();
     } catch (e) {
+      final message = _readableError(e);
+      if (mounted) setState(() => _lastError = message);
       if (mounted)
         ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('Download failed: $e')));
+            .showSnackBar(SnackBar(content: Text('Download failed: $message')));
     }
     if (mounted) setState(() => _downloading = false);
   }
@@ -1805,13 +1830,29 @@ class _ModelRadioTileState extends State<_ModelRadioTile>
                         )
                       : Padding(
                           padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-                          child: SizedBox(
-                            width: double.infinity,
-                            child: ElevatedButton.icon(
-                              onPressed: _checking ? null : _download,
-                              icon: const Icon(Icons.download, size: 18),
-                              label: Text('Download ${widget.title}'),
-                            ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (_lastError != null) ...[
+                                Text(
+                                  _lastError!,
+                                  style: TextStyle(
+                                      fontSize: 11, color: Colors.red[700]),
+                                ),
+                                const SizedBox(height: 6),
+                              ],
+                              SizedBox(
+                                width: double.infinity,
+                                child: ElevatedButton.icon(
+                                  onPressed: _checking ? null : _download,
+                                  icon: const Icon(Icons.download, size: 18),
+                                  label: Text(_lastError == null
+                                      ? 'Download ${widget.title}'
+                                      : 'Retry download'),
+                                ),
+                              ),
+                            ],
                           ),
                         ),
             ),
