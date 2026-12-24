@@ -327,7 +327,8 @@ class MainActivity : FlutterActivity() {
                     result.success(mapOf(
                         "available" to available,
                         "configured" to true,
-                        "modelId" to modelId
+                        "modelId" to modelId,
+                        "lastError" to if (available) null else service.getLastDownloadError(modelId)
                     ))
                 }
 
