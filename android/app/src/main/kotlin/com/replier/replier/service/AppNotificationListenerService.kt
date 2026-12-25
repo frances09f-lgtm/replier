@@ -884,7 +884,7 @@ class AppNotificationListenerService : NotificationListenerService() {
         notifyPipelineStatus("analysing", batch.sender)
         if (batch.isGroupChat || confirmedDirectTarget(batch.latestNotificationKey, batch.packageName,
                 batch.latestShortcutId, batch.latestTag, batch.latestId) == null) {
-            notifyReplyError("Reply skipped: this conversation is not a confirmed one-to-one chat. " + describeRefusal(key))
+            notifyReplyError("Reply skipped: this conversation is not a confirmed one-to-one chat. " + describeRefusal(batch.latestNotificationKey))
             failAnalysis(attemptId)
             return
         }
@@ -971,7 +971,7 @@ class AppNotificationListenerService : NotificationListenerService() {
             if (!analysisAttempts.isActive(attemptId)) return
             if (confirmedDirectTarget(batch.latestNotificationKey, batch.packageName,
                     batch.latestShortcutId, batch.latestTag, batch.latestId) == null) {
-                notifyReplyError("Reply skipped: this conversation is not a confirmed one-to-one chat. " + describeRefusal(key))
+                notifyReplyError("Reply skipped: this conversation is not a confirmed one-to-one chat. " + describeRefusal(batch.latestNotificationKey))
                 failAnalysis(attemptId)
                 return
             }
@@ -1321,7 +1321,7 @@ class AppNotificationListenerService : NotificationListenerService() {
                 }
             }.distinct().size
             val personSender = (api28 && messages.any { it.senderPerson != null }) ||
-                extras.containsKey(Notification.EXTRA_PERSON)
+                extras.containsKey(Notification.EXTRA_PEOPLE)
             ChatTypePolicy.Evidence(
                 supportedPackage = sbn.packageName in supportedPackages,
                 summary = notification.flags and Notification.FLAG_GROUP_SUMMARY != 0,
@@ -1330,7 +1330,7 @@ class AppNotificationListenerService : NotificationListenerService() {
                 styleGroup = styleGroup,
                 hasConversationTitle = !extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE).isNullOrBlank(),
                 distinctSenders = senders,
-                hasShortcut = !sbn.shortcutId.isNullOrBlank(),
+                hasShortcut = !getShortcutId(sbn).isNullOrBlank(),
                 personSender = personSender,
                 messageCount = messages.size,
                 messagingApp = ChatTypePolicy.isMessagingApp(sbn.packageName),
@@ -1577,7 +1577,7 @@ class AppNotificationListenerService : NotificationListenerService() {
         sbnId: Int? = null,
     ) {
         if (confirmedDirectTarget(notificationKey, packageName, shortcutId, sbnTag, sbnId) == null) {
-            notifyUnsafeChatSkipped(key)
+            notifyUnsafeChatSkipped(notificationKey)
             return
         }
         val confirmId = UUID.randomUUID().toString()
