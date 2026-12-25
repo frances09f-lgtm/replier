@@ -19,8 +19,20 @@ class ChatTypePolicyTest {
     @Test fun multipleStableSendersAreGroup() = assertEquals(g, ChatTypePolicy.classify(direct().copy(distinctSenders = 2)))
     @Test fun missingFlagIsNotDirect() = assertEquals(u, ChatTypePolicy.classify(direct().copy(explicitGroup = null)))
     @Test fun oneVisibleSenderDoesNotProveDirect() = assertEquals(u, ChatTypePolicy.classify(direct().copy(explicitGroup = null, styleGroup = false)))
-    @Test fun noMessagingStyleIsUnknown() = assertEquals(u, ChatTypePolicy.classify(direct().copy(messagingStyle = false, styleGroup = null)))
-    @Test fun missingStyleTypeIsUnknown() = assertEquals(u, ChatTypePolicy.classify(direct().copy(styleGroup = null)))
+    // The app stating the conversation is not a group is enough on its own; the
+    // messaging style is not required for that case.
+    @Test fun explicitDirectWithoutMessagingStyleIsDirect() =
+        assertEquals(d, ChatTypePolicy.classify(direct().copy(messagingStyle = false, styleGroup = null)))
+    @Test fun explicitDirectWithoutStyleTypeIsDirect() =
+        assertEquals(d, ChatTypePolicy.classify(direct().copy(styleGroup = null)))
+
+    // No group flag, no style, no shortcut and no person: genuinely unknown.
+    @Test fun nothingButOneSenderIsUnknown() = assertEquals(
+        u,
+        ChatTypePolicy.classify(
+            direct().copy(explicitGroup = null, styleGroup = null, messagingStyle = false)
+        ),
+    )
     @Test fun summaryIsNotConversation() = assertEquals(ChatTypePolicy.Kind.SUMMARY, ChatTypePolicy.classify(direct().copy(summary = true)))
     @Test fun malformedMetadataFailsClosed() = assertEquals(u, ChatTypePolicy.classify(direct().copy(malformed = true)))
     @Test fun unsupportedPackageFailsClosed() = assertEquals(u, ChatTypePolicy.classify(direct().copy(supportedPackage = false)))
