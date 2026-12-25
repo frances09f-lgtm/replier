@@ -20,7 +20,7 @@ class ReplyActionSelectorTest {
     fun `a reply titled action wins among free form actions`() {
         val order = ReplyActionSelector.order(
             listOf(
-                ReplyActionSelector.Candidate("Quick reply", allowFreeFormInput = true, remoteInputCount = 1),
+                ReplyActionSelector.Candidate("Mark as read", allowFreeFormInput = true, remoteInputCount = 1),
                 ReplyActionSelector.Candidate("Reply", allowFreeFormInput = true, remoteInputCount = 1),
             )
         )
