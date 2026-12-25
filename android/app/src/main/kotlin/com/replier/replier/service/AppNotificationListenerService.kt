@@ -31,6 +31,8 @@ class AppNotificationListenerService : NotificationListenerService() {
         private const val REPLY_ERROR_NOTIFICATION_ID = 977
         private const val CONFIRM_NOTIFICATION_ID_BASE = 9000
         private const val CONFIRM_TIMEOUT_MS = 15_000L
+        /** Smallest delay for a queued reply, so the timer never fires immediately. */
+        private const val MIN_QUEUE_DELAY_MS = 500L
 
         const val ACTION_APPROVE = "com.replier.replier.APPROVE_REPLY"
         const val ACTION_DENY = "com.replier.replier.DENY_REPLY"
@@ -153,6 +155,8 @@ class AppNotificationListenerService : NotificationListenerService() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val directChatGate = DirectChatGate()
     private val replyLedger by lazy { ReplyLedger.from(applicationContext) }
+    /** Delayed flush per conversation, so a newer message replaces the older timer. */
+    private val queuedFlushes = mutableMapOf<String, Runnable>()
     private val analysisAttempts = AnalysisAttempts { SystemClock.elapsedRealtime() }
     private val analysisEpoch = UUID.randomUUID().toString()
     private var analysisRevision = 0L
@@ -297,6 +301,13 @@ class AppNotificationListenerService : NotificationListenerService() {
         Log.d(TAG, "AppNotificationListenerService created")
     }
 
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        // Rebinding after a process death is the other moment a queued reply can
+        // come back to life.
+        resumeQueuedReplies()
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         activeScheduledReplies.values.forEach { scheduled ->
@@ -308,6 +319,8 @@ class AppNotificationListenerService : NotificationListenerService() {
             }
         }
         activeScheduledReplies.clear()
+        queuedFlushes.values.forEach { mainHandler.removeCallbacks(it) }
+        queuedFlushes.clear()
         messageBatcher.cancelAll()
         directChatGate.clear()
         analysisAttempts.cancelAll()
@@ -329,7 +342,7 @@ class AppNotificationListenerService : NotificationListenerService() {
         }
     }
 
-    private fun processNotification(sbn: StatusBarNotification) {
+    private fun processNotification(sbn: StatusBarNotification, queued: Boolean = false) {
         val packageName = sbn.packageName
         if (!supportedPackages.contains(packageName)) return
         recordPipelineEvent("Got a notification from ${getAppName(packageName)}")
@@ -351,7 +364,10 @@ class AppNotificationListenerService : NotificationListenerService() {
                 nowMs = System.currentTimeMillis(),
             )
         )
-        if (admission != NotificationAdmission.Verdict.CONSIDER) {
+        // A queued message was admitted when it arrived; re-running the freshness
+        // rule here would drop it for being old, which is the opposite of the
+        // point of holding it.
+        if (!queued && admission != NotificationAdmission.Verdict.CONSIDER) {
             recordPipelineEvent("Ignored notification: $admission")
             return
         }
@@ -404,7 +420,13 @@ class AppNotificationListenerService : NotificationListenerService() {
                 return
             }
             ReplyLedger.Verdict.SKIP_TOO_SOON -> {
-                recordPipelineEvent("Skipped: replied in this chat moments ago")
+                if (queued) {
+                    // Another reply went out in this chat while this one waited:
+                    // the newer message wins, this one is no longer the answer.
+                    recordPipelineEvent("Queued reply dropped: a newer reply went out in this chat first")
+                    return
+                }
+                queueReply(sbn, packageName, ledgerConversation, ledgerInstance)
                 return
             }
             ReplyLedger.Verdict.ALLOW ->
@@ -467,7 +489,8 @@ class AppNotificationListenerService : NotificationListenerService() {
         val incomingKey = senderKey(sender)
         val normalizedIncoming = message.trim().lowercase()
         val lastIncoming = lastHandledIncoming[incomingKey]
-        if (lastIncoming != null &&
+        if (!queued &&
+            lastIncoming != null &&
             lastIncoming.first == normalizedIncoming &&
             now - lastIncoming.second < incomingDedupeWindowMs
         ) {
@@ -611,6 +634,106 @@ class AppNotificationListenerService : NotificationListenerService() {
             sbnTag = sbn.tag,
             sbnId = sbn.id,
         )
+    }
+
+    // ── Queued replies ──────────────────────────────────────────────────────
+
+    /**
+     * A message that arrives inside the minimum gap is held, never dropped. One
+     * entry per conversation: a newer message replaces the older one, so a burst
+     * gets one reply to its newest message.
+     */
+    private fun queueReply(
+        sbn: StatusBarNotification,
+        packageName: String,
+        conversation: String,
+        instanceId: String,
+    ) {
+        val waitMs = replyLedger.gapRemainingMs(packageName, conversation)
+            .coerceAtLeast(MIN_QUEUE_DELAY_MS)
+        replyLedger.enqueue(
+            packageName = packageName,
+            conversation = conversation,
+            instanceId = instanceId,
+            notificationKey = sbn.key,
+            dueAt = System.currentTimeMillis() + waitMs,
+        )
+        recordPipelineEvent(
+            "Reply queued: this chat was just answered. Holding ${waitMs / 1000}s, " +
+                "then replying to the newest message."
+        )
+        scheduleQueuedFlush(packageName, conversation, waitMs)
+    }
+
+    private fun queuedKey(packageName: String, conversation: String) =
+        "$packageName|$conversation"
+
+    private fun scheduleQueuedFlush(packageName: String, conversation: String, delayMs: Long) {
+        val key = queuedKey(packageName, conversation)
+        queuedFlushes.remove(key)?.let { mainHandler.removeCallbacks(it) }
+        val runnable = Runnable { flushQueuedReply(packageName, conversation) }
+        queuedFlushes[key] = runnable
+        mainHandler.postDelayed(runnable, delayMs.coerceAtLeast(MIN_QUEUE_DELAY_MS))
+    }
+
+    /** The gap has ended: answer the newest message in that chat, once. */
+    private fun flushQueuedReply(packageName: String, conversation: String) {
+        queuedFlushes.remove(queuedKey(packageName, conversation))
+        val entry = replyLedger.takePending(packageName, conversation) ?: return
+        val remaining = entry.dueAt - System.currentTimeMillis()
+        if (remaining > MIN_QUEUE_DELAY_MS) {
+            // Woken early: put it back and wait out the rest.
+            replyLedger.enqueue(
+                packageName = packageName,
+                conversation = conversation,
+                instanceId = entry.instanceId,
+                notificationKey = entry.notificationKey,
+                dueAt = entry.dueAt,
+            )
+            scheduleQueuedFlush(packageName, conversation, remaining)
+            return
+        }
+        val live = newestActiveFor(packageName, conversation)
+        if (live == null) {
+            recordPipelineEvent("Queued reply dropped: that chat's notification is gone")
+            return
+        }
+        // This message was held back on purpose, so let its instance through the
+        // duplicate check exactly once.
+        replyLedger.forgetInstance(packageName, conversation, "${live.key}|${live.postTime}")
+        Log.d(TAG, "Flushing queued reply for $packageName / $conversation")
+        processNotification(live, queued = true)
+    }
+
+    /** The newest live notification for one conversation, or null if it is gone. */
+    private fun newestActiveFor(packageName: String, conversation: String): StatusBarNotification? =
+        try {
+            activeNotifications
+                ?.filter { it.packageName == packageName }
+                ?.filter { (getShortcutId(it) ?: it.tag ?: it.key) == conversation }
+                ?.maxByOrNull { it.postTime }
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not read active notifications", e)
+            null
+        }
+
+    /** After a rebind: answer what is already due, reschedule what still waits. */
+    private fun resumeQueuedReplies() {
+        val entries = try {
+            replyLedger.pendingSnapshot()
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not read queued replies", e)
+            return
+        }
+        if (entries.isEmpty()) return
+        val now = System.currentTimeMillis()
+        for (entry in entries) {
+            if (entry.dueAt <= now) {
+                flushQueuedReply(entry.packageName, entry.conversation)
+            } else {
+                scheduleQueuedFlush(entry.packageName, entry.conversation, entry.dueAt - now)
+            }
+        }
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification) {

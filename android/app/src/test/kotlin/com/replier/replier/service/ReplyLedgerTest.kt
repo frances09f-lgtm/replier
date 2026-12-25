@@ -14,7 +14,7 @@ class ReplyLedgerTest {
 
     private var now = 1_000_000L
 
-    private fun ledger(store: FakeStore, minGapMs: Long = 10_000L, ttlMs: Long = 24 * 60 * 60 * 1000L) =
+    private fun ledger(store: FakeStore, minGapMs: Long = ReplyLedger.DEFAULT_MIN_GAP_MS, ttlMs: Long = 24 * 60 * 60 * 1000L) =
         ReplyLedger(store = store, clock = { now }, instanceTtlMs = ttlMs, minGapMs = minGapMs)
 
     @Test
@@ -56,7 +56,7 @@ class ReplyLedgerTest {
     @Test
     fun `a second reply inside the minimum gap is refused`() {
         val store = FakeStore()
-        val ledger = ledger(store)
+        val ledger = ledger(store, minGapMs = 10_000L)
         ledger.markReplied("com.whatsapp", "chat-1", "key|100")
 
         now += 4_000L
@@ -70,6 +70,11 @@ class ReplyLedgerTest {
             ReplyLedger.Verdict.ALLOW,
             ledger.verdict("com.whatsapp", "chat-1", "key|200"),
         )
+    }
+
+    @Test
+    fun `the default gap is three seconds`() {
+        assertEquals(3_000L, ReplyLedger.DEFAULT_MIN_GAP_MS)
     }
 
     @Test

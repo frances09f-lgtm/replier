@@ -71,4 +71,37 @@ void main() {
         isFalse);
     expect(SkipReasons.isAiRepliesOff(''), isFalse);
   });
+
+  test('a queued reply reads as waiting, not as a skip or a failure', () async {
+    const reason = 'Reply queued: this chat was just answered. Holding 2s, then '
+        'replying to the newest message.';
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+            const MethodChannel(AppConstants.notificationChannel),
+            (call) async {
+      if (call.method == 'getPipelineEvents') {
+        return [
+          jsonEncode({
+            'id': 'queued-1',
+            'ts': DateTime.now().millisecondsSinceEpoch,
+            'reason': reason,
+          })
+        ];
+      }
+      return null;
+    });
+
+    AutoReplyService(
+      ruleRepository: RuleRepository(),
+      logRepository: LogRepository(),
+    ).initialize();
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+
+    final stored =
+        LogRepository().getAllLogs().firstWhere((l) => l.id == 'queued-1');
+    expect(stored.failureReason, contains(SkipReasons.replyQueued));
+    expect(SkipReasons.isReplyQueued(stored.failureReason), isTrue);
+    // It must not be mistaken for the AI-off switch or for a hard failure.
+    expect(SkipReasons.isAiRepliesOff(stored.failureReason), isFalse);
+  });
 }

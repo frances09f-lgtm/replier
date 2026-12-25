@@ -268,8 +268,11 @@ class _LogCard extends ConsumerWidget {
     final isBad = log.rating == -1;
     final isFailure = log.failureReason.isNotEmpty;
     // "AI replies are off" is a skip, not a failure: nothing was attempted. It
-    // gets its own title, its own wording and the switch that fixes it.
+    // gets its own title, its own wording and the switch that fixes it. A queued
+    // reply is a hold, not a failure either.
     final isAiOff = isFailure && SkipReasons.isAiRepliesOff(log.failureReason);
+    final isQueued = isFailure && SkipReasons.isReplyQueued(log.failureReason);
+    final isNotice = isAiOff || isQueued;
     final aiRepliesOn = ref.watch(appSettingsProvider).aiReplyEnabled;
     final c = DraftColors.of(context);
     final tt = Theme.of(context).textTheme;
@@ -310,7 +313,9 @@ class _LogCard extends ConsumerWidget {
                       child: Text(
                         isAiOff
                             ? 'AI replies are off'
-                            : (isFailure ? 'Reply failed' : log.sender),
+                            : isQueued
+                                ? 'Reply queued'
+                                : (isFailure ? 'Reply failed' : log.sender),
                         style: tt.titleSmall?.copyWith(
                           fontWeight: FontWeight.w700,
                           color: c.tx,
@@ -333,11 +338,11 @@ class _LogCard extends ConsumerWidget {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        isAiOff
+                        isNotice
                             ? log.failureReason
                             : 'Failed: ${log.failureReason}',
                         style: tt.bodyMedium?.copyWith(
-                          color: isAiOff ? const Color(0xFFB26A00) : c.err,
+                          color: isNotice ? const Color(0xFFB26A00) : c.err,
                         ),
                       ),
                       if (isAiOff) ...[
@@ -382,7 +387,9 @@ class _LogCard extends ConsumerWidget {
                   spacing: 8,
                   runSpacing: 6,
                   children: [
-                    if (isAiOff)
+                    if (isQueued)
+                      const DraftChip.wait('Waiting')
+                    else if (isAiOff)
                       const DraftChip.wait('Skipped')
                     else if (isFailure)
                       const DraftChip.bad('Failed')
