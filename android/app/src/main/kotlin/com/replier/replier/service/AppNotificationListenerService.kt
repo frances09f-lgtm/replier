@@ -568,7 +568,9 @@ class AppNotificationListenerService : NotificationListenerService() {
                 }
             } else {
                 Log.d(TAG, "No matching rule for message: '${message.take(50)}'")
-                recordPipelineEvent("Skipped: no rule matched and AI replies are off")
+                // Not a failure: nothing was attempted. Say so plainly and name the
+                // switch, so Logs shows why the message went unanswered.
+                recordPipelineEvent(SkipReasons.aiRepliesOff(getAppName(packageName)))
             }
             return
         }

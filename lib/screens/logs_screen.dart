@@ -7,6 +7,7 @@ import 'package:intl/intl.dart';
 import '../models/reply_log.dart';
 import '../providers/log_provider.dart';
 import '../providers/settings_provider.dart';
+import '../utils/skip_reasons.dart';
 
 /// Screen for viewing reply logs
 class LogsScreen extends ConsumerWidget {
@@ -266,6 +267,10 @@ class _LogCard extends ConsumerWidget {
     final isGood = log.rating == 1;
     final isBad = log.rating == -1;
     final isFailure = log.failureReason.isNotEmpty;
+    // "AI replies are off" is a skip, not a failure: nothing was attempted. It
+    // gets its own title, its own wording and the switch that fixes it.
+    final isAiOff = isFailure && SkipReasons.isAiRepliesOff(log.failureReason);
+    final aiRepliesOn = ref.watch(appSettingsProvider).aiReplyEnabled;
     final c = DraftColors.of(context);
     final tt = Theme.of(context).textTheme;
     final isWa = log.appName.toLowerCase().contains('whats');
@@ -303,7 +308,9 @@ class _LogCard extends ConsumerWidget {
                   children: [
                     Expanded(
                       child: Text(
-                        isFailure ? 'Reply failed' : log.sender,
+                        isAiOff
+                            ? 'AI replies are off'
+                            : (isFailure ? 'Reply failed' : log.sender),
                         style: tt.titleSmall?.copyWith(
                           fontWeight: FontWeight.w700,
                           color: c.tx,
@@ -322,9 +329,39 @@ class _LogCard extends ConsumerWidget {
                       style: tt.bodySmall?.copyWith(color: c.mut)),
                 const SizedBox(height: 6),
                 if (isFailure)
-                  Text(
-                    'Failed: ${log.failureReason}',
-                    style: tt.bodyMedium?.copyWith(color: c.err),
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        isAiOff
+                            ? log.failureReason
+                            : 'Failed: ${log.failureReason}',
+                        style: tt.bodyMedium?.copyWith(
+                          color: isAiOff ? const Color(0xFFB26A00) : c.err,
+                        ),
+                      ),
+                      if (isAiOff) ...[
+                        const SizedBox(height: 4),
+                        Text(
+                          'Nothing was sent. Messages with no matching rule stay '
+                          'unanswered while this is off.',
+                          style: tt.bodySmall?.copyWith(color: c.mut),
+                        ),
+                        const SizedBox(height: 8),
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: DraftButton(
+                            aiRepliesOn
+                                ? 'AI replies are on'
+                                : 'Turn on AI replies',
+                            icon: Icons.auto_awesome_outlined,
+                            onPressed: aiRepliesOn
+                                ? null
+                                : () => _turnOnAiReplies(context, ref),
+                          ),
+                        ),
+                      ],
+                    ],
                   )
                 else ...[
                   Text(
@@ -345,7 +382,9 @@ class _LogCard extends ConsumerWidget {
                   spacing: 8,
                   runSpacing: 6,
                   children: [
-                    if (isFailure)
+                    if (isAiOff)
+                      const DraftChip.wait('Skipped')
+                    else if (isFailure)
                       const DraftChip.bad('Failed')
                     else ...[
                       const DraftChip.wait('Submitted'),
@@ -407,6 +446,26 @@ class _LogCard extends ConsumerWidget {
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  /// One tap from the skip to the switch. It only ever turns AI on: if the
+  /// setting already changed underneath (he flipped it in Settings), toggling
+  /// here would turn it back off, so check first.
+  Future<void> _turnOnAiReplies(BuildContext context, WidgetRef ref) async {
+    final messenger = ScaffoldMessenger.of(context);
+    if (ref.read(appSettingsProvider).aiReplyEnabled) {
+      messenger.showSnackBar(
+        const SnackBar(content: Text('AI replies are already on.')),
+      );
+      return;
+    }
+    await ref.read(appSettingsProvider.notifier).toggleAiReplyEnabled();
+    messenger.showSnackBar(
+      const SnackBar(
+        content: Text('AI replies are on. New messages get a reply when no rule '
+            'matches.'),
       ),
     );
   }
