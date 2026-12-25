@@ -152,6 +152,7 @@ class AppNotificationListenerService : NotificationListenerService() {
     private lateinit var messageBatcher: MessageBatcher
     private val mainHandler = Handler(Looper.getMainLooper())
     private val directChatGate = DirectChatGate()
+    private val replyLedger by lazy { ReplyLedger.from(applicationContext) }
     private val analysisAttempts = AnalysisAttempts { SystemClock.elapsedRealtime() }
     private val analysisEpoch = UUID.randomUUID().toString()
     private var analysisRevision = 0L
@@ -341,6 +342,20 @@ class AppNotificationListenerService : NotificationListenerService() {
             return
         }
 
+        val admission = NotificationAdmission.decide(
+            NotificationAdmission.Input(
+                supportedPackage = true,
+                ongoing = sbn.isOngoing,
+                groupSummary = false,
+                postTimeMs = sbn.postTime,
+                nowMs = System.currentTimeMillis(),
+            )
+        )
+        if (admission != NotificationAdmission.Verdict.CONSIDER) {
+            recordPipelineEvent("Ignored notification: $admission")
+            return
+        }
+
         notificationArrivalTimes[sbn.key] = SystemClock.elapsedRealtime()
         if (notificationArrivalTimes.size > 100) {
             val cutoff = SystemClock.elapsedRealtime() - 10 * 60_000L
@@ -378,6 +393,23 @@ class AppNotificationListenerService : NotificationListenerService() {
         }
 
         val now = System.currentTimeMillis()
+
+        // Persisted across process death, so a restart, reboot or rebind cannot
+        // answer the same notification twice or fire twice in one chat.
+        val ledgerConversation = getShortcutId(sbn) ?: sbn.tag ?: sbn.key
+        val ledgerInstance = "${sbn.key}|${sbn.postTime}"
+        when (replyLedger.verdict(packageName, ledgerConversation, ledgerInstance)) {
+            ReplyLedger.Verdict.SKIP_ALREADY_HANDLED -> {
+                recordPipelineEvent("Skipped: this message was already handled")
+                return
+            }
+            ReplyLedger.Verdict.SKIP_TOO_SOON -> {
+                recordPipelineEvent("Skipped: replied in this chat moments ago")
+                return
+            }
+            ReplyLedger.Verdict.ALLOW ->
+                replyLedger.markHandled(packageName, ledgerConversation, ledgerInstance)
+        }
 
         val active = activeScheduledReplies[senderKey(sender)]
         if (active != null && active.originalMessage.isNotBlank() && active.originalMessage.trim().equals(message.trim(), ignoreCase = true)) {
@@ -640,11 +672,23 @@ class AppNotificationListenerService : NotificationListenerService() {
             val actions = sbn.notification.actions
             Log.d(TAG, "Notification ${sbn.key} has ${actions?.size ?: 0} actions")
             if (!actions.isNullOrEmpty()) {
-                for ((i, action) in actions.withIndex()) {
+                val orderedActions = ReplyActionSelector.order(
+                    actions.map { candidate ->
+                        ReplyActionSelector.Candidate(
+                            title = candidate.title?.toString(),
+                            allowFreeFormInput = candidate.remoteInputs?.any { it.allowFreeFormInput } == true,
+                            remoteInputCount = candidate.remoteInputs?.size ?: 0,
+                        )
+                    }
+                )
+                for (i in orderedActions) {
+                    val action = actions[i]
                     val hasRemote = !action.remoteInputs.isNullOrEmpty()
                     Log.d(TAG, "  Action[$i]: '${action.title}', hasRemoteInput=$hasRemote")
                     if (!action.remoteInputs.isNullOrEmpty()) {
-                        val remoteInput = action.remoteInputs[0]
+                        val remoteInput =
+                            action.remoteInputs.firstOrNull { it.allowFreeFormInput }
+                                ?: action.remoteInputs[0]
                         val replyIntent = Intent()
                         RemoteInput.addResultsToIntent(
                             action.remoteInputs,
@@ -661,6 +705,12 @@ class AppNotificationListenerService : NotificationListenerService() {
                             }
                             action.actionIntent.send(applicationContext, 0, replyIntent)
                             ruleEngine.recordReplySent(sender, replyText)
+                            // Only after the send went through, so a failed send can be retried.
+                            replyLedger.markReplied(
+                                sbn.packageName,
+                                getShortcutId(sbn) ?: sbn.tag ?: sbn.key,
+                                "${sbn.key}|${sbn.postTime}",
+                            )
 
                             val arrivedAt = notificationArrivalTimes.remove(key)
                             if (arrivedAt != null) {

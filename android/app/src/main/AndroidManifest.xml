@@ -57,6 +57,16 @@
             <intent-filter>
                 <action android:name="android.service.notification.NotificationListenerService" />
             </intent-filter>
+            <!-- Ask the OS to deliver conversation and alerting notifications only, and
+                 never ongoing ones, so a music player, a download or a navigation prompt
+                 can never be answered. Silent is deliberately left enabled: a muted chat
+                 still gets replies, which is a product choice, not an oversight. -->
+            <meta-data
+                android:name="android.service.notification.default_filter_types"
+                android:value="conversations|alerting" />
+            <meta-data
+                android:name="android.service.notification.disabled_filter_types"
+                android:value="ongoing" />
         </service>
 
         <!-- Foreground service to keep the process alive -->
@@ -78,6 +88,7 @@
             <intent-filter android:priority="999">
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
 

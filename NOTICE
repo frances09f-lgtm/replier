@@ -1,0 +1,24 @@
+Replier
+=======
+
+This project contains ideas reimplemented from other free software. No source
+code was copied from the projects below; the implementations here are original
+and were written for Replier's own architecture.
+
+Atomatic (https://github.com/adeekshith/watomatic)
+  Copyright the Atomatic contributors. Licensed under the GNU General Public
+  License v3.
+  Ideas taken:
+    - Declaring notification listener filter types in the manifest so ongoing
+      and silent notifications are never delivered to the app
+      (NotificationAdmission.kt, AndroidManifest.xml).
+    - Refusing to answer a notification that was posted too long ago, so a
+      restart cannot answer a stale message (NotificationAdmission.kt).
+    - A hard minimum gap between replies to the same conversation, on top of the
+      user's configured delay (ReplyLedger.kt).
+    - Preferring the notification action whose title reads as "Reply" when
+      several actions carry a remote input (ReplyActionSelector.kt).
+
+Atomatic is licensed under the GPLv3. Replier is not, so nothing from Atomatic
+was copied into this repository. If you redistribute Replier and believe any
+part of it is a derivative of Atomatic, the GPLv3 terms apply to that part.
