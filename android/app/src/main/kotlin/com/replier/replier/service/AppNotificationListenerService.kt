@@ -232,7 +232,7 @@ class AppNotificationListenerService : NotificationListenerService() {
         onBeforeSend: (() -> Unit)? = null,
     ) {
         if (confirmedDirectTarget(key, packageName, shortcutId, sbnTag, sbnId) == null) {
-            notifyUnsafeChatSkipped()
+            notifyUnsafeChatSkipped(key)
             return
         }
         cancelScheduledReply(sender)
@@ -388,13 +388,13 @@ class AppNotificationListenerService : NotificationListenerService() {
         val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: ""
         val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString() ?: ""
         val message = if (bigText.isNotEmpty()) bigText else text
-        val chatKind = classifyChat(notification, packageName)
+        val chatKind = classifyChat(sbn)
         val target = chatTarget(sbn)
         val revoked = directChatGate.record(target, chatKind)
         revoked.forEach { cancelUnsafeConversation(it) }
         if (chatKind != ChatTypePolicy.Kind.DIRECT || !target.stable) {
             Log.i(TAG, "Skipping auto reply: chat type=$chatKind, stable=${target.stable}")
-            recordPipelineEvent("Skipped: chat is not a confirmed one-to-one chat (type=$chatKind, stable=${target.stable})")
+            recordPipelineEvent("Skipped: not a confirmed one-to-one chat (type=$chatKind, stable=${target.stable}, ${ChatTypePolicy.describe(chatEvidence(sbn))})")
             return
         }
         val isGroupChat = false
@@ -781,7 +781,7 @@ class AppNotificationListenerService : NotificationListenerService() {
         try {
             val sbn = confirmedDirectTarget(key, expectedPackageName, expectedShortcutId, expectedTag, expectedId)
             if (sbn == null) {
-                notifyUnsafeChatSkipped()
+                notifyUnsafeChatSkipped(key)
                 return
             }
 
@@ -825,7 +825,7 @@ class AppNotificationListenerService : NotificationListenerService() {
                         try {
                             val latest = confirmedDirectTarget(key, expectedPackageName, expectedShortcutId, expectedTag, expectedId)
                             if (latest == null || latest.key != sbn.key || latest.postTime != sbn.postTime) {
-                                notifyUnsafeChatSkipped()
+                                notifyUnsafeChatSkipped(key)
                                 return
                             }
                             action.actionIntent.send(applicationContext, 0, replyIntent)
@@ -884,7 +884,7 @@ class AppNotificationListenerService : NotificationListenerService() {
         notifyPipelineStatus("analysing", batch.sender)
         if (batch.isGroupChat || confirmedDirectTarget(batch.latestNotificationKey, batch.packageName,
                 batch.latestShortcutId, batch.latestTag, batch.latestId) == null) {
-            notifyReplyError("Reply skipped: conversation could not be confirmed as a one-to-one chat")
+            notifyReplyError("Reply skipped: this conversation is not a confirmed one-to-one chat. " + describeRefusal(key))
             failAnalysis(attemptId)
             return
         }
@@ -971,7 +971,7 @@ class AppNotificationListenerService : NotificationListenerService() {
             if (!analysisAttempts.isActive(attemptId)) return
             if (confirmedDirectTarget(batch.latestNotificationKey, batch.packageName,
                     batch.latestShortcutId, batch.latestTag, batch.latestId) == null) {
-                notifyReplyError("Reply skipped: conversation could not be confirmed as a one-to-one chat")
+                notifyReplyError("Reply skipped: this conversation is not a confirmed one-to-one chat. " + describeRefusal(key))
                 failAnalysis(attemptId)
                 return
             }
@@ -1299,33 +1299,58 @@ class AppNotificationListenerService : NotificationListenerService() {
 
     private data class Quadruple<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
-    private fun classifyChat(notification: Notification, pkg: String): ChatTypePolicy.Kind {
+    private fun chatEvidence(sbn: StatusBarNotification): ChatTypePolicy.Evidence {
         return try {
+            val notification = sbn.notification
             val extras = notification.extras
             val rawGroup = if (extras.containsKey(Notification.EXTRA_IS_GROUP_CONVERSATION)) {
                 extras.get(Notification.EXTRA_IS_GROUP_CONVERSATION)
             } else null
-            if (rawGroup != null && rawGroup !is Boolean) return ChatTypePolicy.Kind.UNKNOWN
+            if (rawGroup != null && rawGroup !is Boolean) {
+                return ChatTypePolicy.Evidence(supportedPackage = false, malformed = true)
+            }
             val explicitGroup = rawGroup as? Boolean
-            val style = Notification.Builder.recoverBuilder(this, notification).style as? Notification.MessagingStyle
-            val styleGroup = if (android.os.Build.VERSION.SDK_INT >= 28) style?.isGroupConversation else explicitGroup
-            val senders = if (android.os.Build.VERSION.SDK_INT >= 28) {
-                style?.messages.orEmpty().mapNotNull { message ->
-                    message.senderPerson?.let { person ->
-                        person.key?.takeIf { it.isNotBlank() } ?: person.uri?.takeIf { it.isNotBlank() }
-                    }
-                }.distinct().size
-            } else 0
-            ChatTypePolicy.classify(ChatTypePolicy.Evidence(
-                supportedPackage = pkg in supportedPackages,
+            val style = Notification.Builder.recoverBuilder(this, notification).style
+                as? Notification.MessagingStyle
+            val api28 = android.os.Build.VERSION.SDK_INT >= 28
+            val styleGroup = if (api28) style?.isGroupConversation else explicitGroup
+            val messages = if (api28) style?.messages.orEmpty() else emptyList()
+            val senders = messages.mapNotNull { message ->
+                message.senderPerson?.let { person ->
+                    person.key?.takeIf { it.isNotBlank() } ?: person.uri?.takeIf { it.isNotBlank() }
+                }
+            }.distinct().size
+            val personSender = (api28 && messages.any { it.senderPerson != null }) ||
+                extras.containsKey(Notification.EXTRA_PERSON)
+            ChatTypePolicy.Evidence(
+                supportedPackage = sbn.packageName in supportedPackages,
                 summary = notification.flags and Notification.FLAG_GROUP_SUMMARY != 0,
                 explicitGroup = explicitGroup,
                 messagingStyle = style != null,
                 styleGroup = styleGroup,
                 hasConversationTitle = !extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE).isNullOrBlank(),
                 distinctSenders = senders,
-            ))
-        } catch (_: Exception) { ChatTypePolicy.Kind.UNKNOWN }
+                hasShortcut = !sbn.shortcutId.isNullOrBlank(),
+                personSender = personSender,
+                messageCount = messages.size,
+                messagingApp = ChatTypePolicy.isMessagingApp(sbn.packageName),
+            )
+        } catch (_: Exception) {
+            ChatTypePolicy.Evidence(supportedPackage = false, malformed = true)
+        }
+    }
+
+    private fun classifyChat(sbn: StatusBarNotification): ChatTypePolicy.Kind =
+        ChatTypePolicy.classify(chatEvidence(sbn))
+
+    /** What the gate actually saw, for the Logs screen. */
+    private fun describeRefusal(key: String): String {
+        val live = try {
+            activeNotifications?.firstOrNull { it.key == key }
+        } catch (_: Exception) {
+            null
+        } ?: return "The notification was gone by then, so nothing could be checked."
+        return ChatTypePolicy.describe(chatEvidence(live))
     }
 
     private fun isGroupSummary(sbn: StatusBarNotification): Boolean = try {
@@ -1370,9 +1395,9 @@ class AppNotificationListenerService : NotificationListenerService() {
             if (id != null && origin.id != id) return null
             val active = activeNotifications ?: return null
             val sameIdentity = active.filter { !isGroupSummary(it) && origin.sameConversation(chatTarget(it)) }
-            if (sameIdentity.any { classifyChat(it.notification, it.packageName) != ChatTypePolicy.Kind.DIRECT }) return null
+            if (sameIdentity.any { classifyChat(it) != ChatTypePolicy.Kind.DIRECT }) return null
             val candidates = sameIdentity.filter { candidate ->
-                directChatGate.permits(key, chatTarget(candidate), classifyChat(candidate.notification, candidate.packageName)) &&
+                directChatGate.permits(key, chatTarget(candidate), classifyChat(candidate)) &&
                     hasReplyAction(candidate)
             }
             candidates.firstOrNull { it.key == key } ?: candidates.singleOrNull()
@@ -1412,9 +1437,13 @@ class AppNotificationListenerService : NotificationListenerService() {
         }
     }
 
-    private fun notifyUnsafeChatSkipped() {
+    private fun notifyUnsafeChatSkipped(key: String) {
+        val detail = describeRefusal(key)
         mainHandler.post {
-            methodChannel?.invokeMethod("onReplyFailed", "Skipped: one-to-one chat and original conversation could not be confirmed")
+            methodChannel?.invokeMethod(
+                "onReplyFailed",
+                "Reply skipped: this conversation is not a confirmed one-to-one chat. $detail",
+            )
         }
     }
 
@@ -1548,7 +1577,7 @@ class AppNotificationListenerService : NotificationListenerService() {
         sbnId: Int? = null,
     ) {
         if (confirmedDirectTarget(notificationKey, packageName, shortcutId, sbnTag, sbnId) == null) {
-            notifyUnsafeChatSkipped()
+            notifyUnsafeChatSkipped(key)
             return
         }
         val confirmId = UUID.randomUUID().toString()

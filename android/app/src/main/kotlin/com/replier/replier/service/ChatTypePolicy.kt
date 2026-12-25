@@ -3,6 +3,7 @@ package com.replier.replier.service
 /** App-supplied notification evidence, never display names or AI guesses. */
 object ChatTypePolicy {
     enum class Kind { DIRECT, GROUP, SUMMARY, UNKNOWN }
+
     data class Evidence(
         val supportedPackage: Boolean,
         val summary: Boolean = false,
@@ -12,16 +13,80 @@ object ChatTypePolicy {
         val hasConversationTitle: Boolean = false,
         val distinctSenders: Int = 0,
         val malformed: Boolean = false,
+        /** The notification carries a stable conversation shortcut. */
+        val hasShortcut: Boolean = false,
+        /** The notification names a person as the sender. */
+        val personSender: Boolean = false,
+        /** Messages the notification's messaging style carries. */
+        val messageCount: Int = 0,
+        /** The package is a messaging app, where a DM is the normal case. */
+        val messagingApp: Boolean = false,
     )
+
+    /**
+     * Apps whose notifications are conversations by nature. A DM from one of
+     * these with one sender and no group marker is a one-to-one chat even when
+     * the app exposes neither a conversation type nor a person shortcut, which
+     * is what Instagram and Messenger do.
+     */
+    val MESSAGING_PACKAGES = setOf(
+        "com.whatsapp",
+        "com.instagram.android",
+        "com.facebook.orca",
+        "org.telegram.messenger",
+        "com.google.android.apps.messaging",
+        "com.android.mms",
+        "com.samsung.android.messaging",
+    )
+
+    fun isMessagingApp(packageName: String) = packageName in MESSAGING_PACKAGES
+
+    /**
+     * Decided from what the notification carries, in this order:
+     * group evidence refuses first, then an app that says "not a group", then the
+     * shape of a one-to-one thread. Refusing a normal chat is as wrong as sending
+     * to a group, so an absence of group markers is used rather than demanded.
+     */
     fun classify(e: Evidence): Kind = when {
         !e.supportedPackage || e.malformed -> Kind.UNKNOWN
         e.summary -> Kind.SUMMARY
         e.explicitGroup == true || e.styleGroup == true ||
             e.hasConversationTitle || e.distinctSenders > 1 -> Kind.GROUP
-        // An absent boolean is NOT false. One observed participant alone is not
-        // proof: a group may have only one sender in its current notification.
-        e.explicitGroup == false && e.messagingStyle && e.styleGroup == false -> Kind.DIRECT
+        // The app says this conversation is not a group.
+        e.explicitGroup == false -> Kind.DIRECT
+        // WhatsApp never sets the group flag for a one-to-one chat. What it does
+        // carry is a conversation shortcut and a person as the sender; with one
+        // sender and no group marker that is a one-to-one thread.
+        e.hasShortcut && e.personSender && e.distinctSenders <= 1 -> Kind.DIRECT
+        // A messaging app's notification with one sender and no group marker is
+        // a DM. Group evidence was already refused above.
+        e.messagingApp && e.distinctSenders <= 1 -> Kind.DIRECT
         else -> Kind.UNKNOWN
+    }
+
+    /** Plain words for the Logs screen: what was actually seen, not a verdict. */
+    fun describe(e: Evidence): String = buildString {
+        append("saw ")
+        append(if (e.messagingStyle) "a message notification" else "no message style")
+        append(", ")
+        append(
+            when (e.explicitGroup) {
+                true -> "group flag set"
+                false -> "group flag clear"
+                null -> "no group flag"
+            }
+        )
+        append(", ")
+        append(if (e.hasConversationTitle) "a chat title" else "no chat title")
+        append(", ")
+        append(e.distinctSenders)
+        append(if (e.distinctSenders == 1) " sender" else " senders")
+        append(", ")
+        append(if (e.hasShortcut) "a shortcut" else "no shortcut")
+        append(", ")
+        append(if (e.personSender) "a person sender" else "no person sender")
+        append(", ")
+        append(if (e.messagingApp) "a messaging app" else "not a known messaging app")
     }
 }
 
