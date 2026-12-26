@@ -37,7 +37,9 @@ object DiagnosticReporter {
     private const val KEY_QUEUE = "queue"
 
     private const val UPLOAD_EVERY_MS = 15 * 60_000L
-    private const val MIN_UPLOAD_GAP_MS = 5_000L
+    private const val MIN_UPLOAD_GAP_MS = 60_000L
+    private const val RECORDS_PER_UPLOAD = 50
+    private const val MAX_UPLOADS_PER_RUN = 8
     private const val CONNECT_TIMEOUT_MS = 10_000
     private const val READ_TIMEOUT_MS = 10_000
 
@@ -219,12 +221,18 @@ object DiagnosticReporter {
 
     private fun upload(app: Context) {
         val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val pending = synchronized(this) { readQueue(prefs) }
-        if (pending.isEmpty()) return
-        if (!post(DiagnosticRecord.payload(pending, deviceInfo(app)))) return
-        synchronized(this) {
-            val remaining = readQueue(prefs).drop(pending.size)
-            prefs.edit().putString(KEY_QUEUE, JSONArray(remaining).toString()).apply()
+        val device = deviceInfo(app)
+        // Small batches keep each request well inside the Worker's body cap, and
+        // a rejected batch is never left stuck at the head of the queue.
+        repeat(MAX_UPLOADS_PER_RUN) {
+            val pending = synchronized(this) { readQueue(prefs) }
+            if (pending.isEmpty()) return
+            val slice = pending.take(RECORDS_PER_UPLOAD)
+            if (!post(DiagnosticRecord.payload(slice, device))) return
+            synchronized(this) {
+                val remaining = readQueue(prefs).drop(slice.size)
+                prefs.edit().putString(KEY_QUEUE, JSONArray(remaining).toString()).apply()
+            }
         }
     }
 
