@@ -89,8 +89,14 @@ class DiagnosticRecordTest {
     }
 
     @Test
+    fun longOpaqueRunsAreRedacted() {
+        // A 60-character unbroken run is treated as a possible credential.
+        assertEquals("[redacted]", DiagnosticRecord.redact("x".repeat(60)))
+    }
+
+    @Test
     fun longMessagesAreClipped() {
-        val message = "x".repeat(DiagnosticRecord.MAX_MESSAGE_CHARS + 50)
+        val message = "word ".repeat(300)
         val record = JSONObject(
             DiagnosticRecord.build(
                 ts = 1L,
