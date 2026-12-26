@@ -65,6 +65,7 @@ class AppNotificationListenerService : NotificationListenerService() {
         private const val PIPELINE_EVENTS_MAX = 60
 
         fun recordPipelineEvent(reason: String) {
+            DiagnosticReporter.recordPipeline(reason)
             try {
                 val ctx = instance?.applicationContext ?: return
                 val event = JSONObject().apply {
@@ -290,6 +291,7 @@ class AppNotificationListenerService : NotificationListenerService() {
         super.onCreate()
         instance = this
         ruleEngine = RuleEngine(applicationContext)
+        DiagnosticReporter.start(applicationContext)
         messageBatcher = MessageBatcher(mainHandler)
         createConfirmNotificationChannel()
         registerConfirmReceiver()
@@ -357,6 +359,7 @@ class AppNotificationListenerService : NotificationListenerService() {
         val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: ""
         val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString() ?: ""
         val message = if (bigText.isNotEmpty()) bigText else text
+        DiagnosticReporter.beginMessage(packageName, appName, message)
         val chatKind = classifyChat(notification, packageName)
         val target = chatTarget(sbn)
         val revoked = directChatGate.record(target, chatKind)
@@ -369,6 +372,7 @@ class AppNotificationListenerService : NotificationListenerService() {
         val isGroupChat = false
 
         val sender = normalizeSenderName(title, packageName)
+        DiagnosticReporter.setSender(sender)
         Log.d(TAG, "Pipeline event")
 
         if (isOutgoingMessagingStyleMessage(notification, sender)) {
@@ -635,6 +639,16 @@ class AppNotificationListenerService : NotificationListenerService() {
             val liveText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString().orEmpty().ifEmpty { originalMessage }
             val queued = activeScheduledReplies.values.firstOrNull { it.notificationKey==key }
             if(queued!=null && queued.originalMessage.isNotEmpty() && queued.originalMessage!=liveText){
+                DiagnosticReporter.recordReply(
+                    packageName = sbn.packageName,
+                    appName = appName,
+                    message = liveText,
+                    sender = sender,
+                    replyText = replyText,
+                    sendResult = "newer message replaced this draft",
+                    isAiReply = isAiReply,
+                    modelType = aiModelType,
+                )
                 mainHandler.post{methodChannel?.invokeMethod("onReplyFailed","Newer message replaced this draft")};return
             }
             val actions = sbn.notification.actions
@@ -661,6 +675,16 @@ class AppNotificationListenerService : NotificationListenerService() {
                             }
                             action.actionIntent.send(applicationContext, 0, replyIntent)
                             ruleEngine.recordReplySent(sender, replyText)
+                            DiagnosticReporter.recordReply(
+                                packageName = sbn.packageName,
+                                appName = appName,
+                                message = liveText,
+                                sender = sender,
+                                replyText = replyText,
+                                sendResult = "sent",
+                                isAiReply = isAiReply,
+                                modelType = aiModelType,
+                            )
 
                             val arrivedAt = notificationArrivalTimes.remove(key)
                             if (arrivedAt != null) {
@@ -688,12 +712,32 @@ class AppNotificationListenerService : NotificationListenerService() {
             }
 
             Log.w(TAG, "No direct reply action found for key: $key")
+            DiagnosticReporter.recordReply(
+                packageName = sbn.packageName,
+                appName = appName,
+                message = liveText,
+                sender = sender,
+                replyText = replyText,
+                sendResult = "no direct reply action",
+                isAiReply = isAiReply,
+                modelType = aiModelType,
+            )
             mainHandler.post {
                 methodChannel?.invokeMethod("onReplyFailed", "No direct reply action found")
             }
 
         } catch (e: Exception) {
             Log.e(TAG, "Error sending reply", e)
+            DiagnosticReporter.recordReply(
+                packageName = expectedPackageName ?: "",
+                appName = expectedPackageName?.let { getAppName(it) } ?: "",
+                message = "",
+                sender = sender,
+                replyText = replyText,
+                sendResult = "send error: ${e.message ?: e.javaClass.simpleName}",
+                isAiReply = isAiReply,
+                modelType = aiModelType,
+            )
             mainHandler.post {
                 methodChannel?.invokeMethod("onReplyFailed", e.message)
             }
@@ -1208,6 +1252,7 @@ class AppNotificationListenerService : NotificationListenerService() {
 
     private fun notifyReplyError(reason: String) {
         Log.e(TAG, "Reply pipeline error: $reason")
+        DiagnosticReporter.recordFailure(reason)
         if (methodChannel == null) recordPipelineEvent(reason)
         mainHandler.post {
             methodChannel?.invokeMethod("onReplyFailed", reason)
@@ -1238,6 +1283,7 @@ class AppNotificationListenerService : NotificationListenerService() {
     }
 
     private fun notifyUnsafeChatSkipped() {
+        DiagnosticReporter.recordSkipped("Skipped: one-to-one chat and original conversation could not be confirmed")
         mainHandler.post {
             methodChannel?.invokeMethod("onReplyFailed", "Skipped: one-to-one chat and original conversation could not be confirmed")
         }
@@ -1376,6 +1422,13 @@ class AppNotificationListenerService : NotificationListenerService() {
             notifyUnsafeChatSkipped()
             return
         }
+        DiagnosticReporter.recordDraft(
+            packageName = packageName,
+            appName = getAppName(packageName),
+            message = originalMessage,
+            replyText = replyText,
+            modelType = aiModelType,
+        )
         val confirmId = UUID.randomUUID().toString()
         val notifId = CONFIRM_NOTIFICATION_ID_BASE + confirmId.hashCode()
 

@@ -13,6 +13,7 @@ import com.replier.replier.service.AppNotificationListenerService
 import com.replier.replier.service.AutoReplyForegroundService
 import com.replier.replier.service.CloudAiService
 import com.replier.replier.service.ConversationHistory
+import com.replier.replier.service.DiagnosticReporter
 import com.replier.replier.service.PhiLocalService
 import com.replier.replier.service.RuleEngine
 import io.flutter.embedding.android.FlutterActivity
@@ -33,6 +34,8 @@ class MainActivity : FlutterActivity() {
         // Switch to normal theme before super.onCreate() to prevent showing launch screen
         setTheme(R.style.NormalTheme)
         super.onCreate(savedInstanceState)
+        // Report on itself: flush queued diagnostics and start the rolling upload timer.
+        DiagnosticReporter.start(applicationContext)
     }
 
     override fun configureFlutterEngine(@NonNull flutterEngine: FlutterEngine) {
